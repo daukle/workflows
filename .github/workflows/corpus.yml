@@ -1,0 +1,218 @@
+name: Corpus
+
+# Migrates every pinned project of a migration corpus with daukle and compares what it ships with
+# what the project's own build ships. The caller is the corpus repository: it holds corpus.json, the
+# harness under src/, the image under docker/ and baseline.json. Each entry's reference, the output
+# of the project's own build, is a release asset of the caller, so a run rebuilds no original project.
+
+on:
+  workflow_call:
+    inputs:
+      only:
+        description: 'Space separated entry ids to run; empty runs every entry in the corpus file'
+        required: false
+        type: string
+        default: ''
+      catalog:
+        description: "Plugin catalog url daukle migrate reads; empty takes the harness's default"
+        required: false
+        type: string
+        default: ''
+      corpus:
+        description: 'The pinned list, relative to the repository root'
+        required: false
+        type: string
+        default: 'corpus.json'
+      baseline:
+        description: 'The committed baseline a run is compared against, relative to the repository root'
+        required: false
+        type: string
+        default: 'baseline.json'
+      timeout_minutes:
+        description: "The harness's budget per entry: both original builds and the migration"
+        required: false
+        type: number
+        default: 60
+      job_timeout_minutes:
+        description: "One entry job's budget, the harness's plus pulling the image and moving the reference"
+        required: false
+        type: number
+        default: 120
+      fail_on_regression:
+        description: 'Fail the run when an entry got worse than its baseline'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+      release: ${{ steps.name.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: name
+        run: |
+          set -eu
+          environment=$(sed -n 's/^ENV CORPUS_REFERENCE_ENV=\([^[:space:]]*\).*/\1/p' docker/Dockerfile)
+          [ -n "$environment" ] || { echo "::error::docker/Dockerfile sets no CORPUS_REFERENCE_ENV"; exit 1; }
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${{ hashFiles('docker/**') }}" >> "$GITHUB_OUTPUT"
+          echo "release=references-${environment}" >> "$GITHUB_OUTPUT"
+      - name: Build the image unless this docker/ was built before
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: |
+          set -eu
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "$IMAGE exists."
+          else
+            docker build -t "$IMAGE" docker
+            docker push "$IMAGE"
+          fi
+      - name: Create the release the references live on
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.name.outputs.release }}
+        run: |
+          set -eu
+          gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "$RELEASE" --repo "$GITHUB_REPOSITORY" --latest=false \
+                 --title "$RELEASE" --notes "Each corpus entry's reference, one asset per entry and pinned commit."
+
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      entries: ${{ steps.entries.outputs.entries }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: entries
+        env:
+          CORPUS: ${{ inputs.corpus }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          node -e '
+            const entries = JSON.parse(require("fs").readFileSync(process.env.CORPUS, "utf8"));
+            const only = process.env.ONLY.split(/\s+/).filter(Boolean);
+            const missing = only.filter((id) => !entries.some((entry) => entry.id === id));
+            if (missing.length > 0) { console.error(`::error::no corpus entry is called ${missing.join(", ")}`); process.exit(1); }
+            const chosen = entries.filter((entry) => only.length === 0 || only.includes(entry.id))
+              .map((entry) => ({ id: entry.id, commit: entry.commit, name: entry.id.replaceAll("/", "_") }));
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, `entries=${JSON.stringify(chosen)}\n`);
+          '
+
+  entry:
+    needs: [image, list]
+    name: ${{ matrix.entry.id }}
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(needs.list.outputs.entries) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.job_timeout_minutes }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ${{ needs.image.outputs.image }}
+      RELEASE: ${{ needs.image.outputs.release }}
+      ID: ${{ matrix.entry.id }}
+      NAME: ${{ matrix.entry.name }}
+      COMMIT: ${{ matrix.entry.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free the disk a large build needs
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Restore the stored reference
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/cache/references" "$RUNNER_TEMP/out"
+          asset="$NAME-$COMMIT.tar.gz"
+          if gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$RUNNER_TEMP"; then
+            tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/cache/references"
+            rm "$RUNNER_TEMP/$asset"
+            echo "Restored $asset."
+          else
+            echo "No stored reference; this run builds it."
+          fi
+      - name: Run the entry
+        env:
+          CATALOG: ${{ inputs.catalog }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        run: |
+          set -eu
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull --quiet "$IMAGE"
+          set -- run --only "$ID" --timeout-minutes "$TIMEOUT_MINUTES"
+          if [ -n "$CATALOG" ]; then set -- "$@" --catalog "$CATALOG"; fi
+          status=0
+          docker run --rm -v "$PWD:/corpus:ro" -v "$RUNNER_TEMP/cache:/cache" -v "$RUNNER_TEMP/out:/out" \
+            "$IMAGE" sh /corpus/docker/run.sh "$@" > "$RUNNER_TEMP/console.txt" 2>&1 || status=$?
+          echo "harness exited $status"
+          tail -n 40 "$RUNNER_TEMP/console.txt"
+          mkdir -p "$RUNNER_TEMP/out/logs/$NAME"
+          mv "$RUNNER_TEMP/console.txt" "$RUNNER_TEMP/out/logs/$NAME/console.txt"
+          [ -f "$RUNNER_TEMP/out/$NAME.json" ] || { echo "::error::the harness wrote no result for $ID"; exit 1; }
+      - name: Store a reference this run built
+        run: |
+          set -eu
+          environment=${RELEASE#references-}
+          stored="$environment/$NAME/$COMMIT"
+          reused=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).referenceReused === true)' \
+            "$RUNNER_TEMP/out/$NAME.json")
+          if [ "$reused" = "true" ] || [ ! -f "$RUNNER_TEMP/cache/references/$stored/reference.json" ]; then
+            echo "Nothing new to store."
+            exit 0
+          fi
+          asset="$RUNNER_TEMP/$NAME-$COMMIT.tar.gz"
+          tar -czf "$asset" -C "$RUNNER_TEMP/cache/references" "$stored"
+          gh release upload "$RELEASE" "$asset" --repo "$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.entry.name }}
+          path: |
+            ${{ runner.temp }}/out/${{ matrix.entry.name }}.json
+            ${{ runner.temp }}/out/logs
+          if-no-files-found: ignore
+
+  report:
+    needs: [list, entry]
+    if: always() && needs.list.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+      - name: Rank the backlog and compare against the baseline
+        id: report
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/results"
+          status=0
+          node src/report.ts --results "$RUNNER_TEMP/results" --baseline "$BASELINE" \
+            --summary "$RUNNER_TEMP/summary.md" --next-baseline "$RUNNER_TEMP/baseline.json" || status=$?
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          case "$status" in
+            0) echo "regressed=false" >> "$GITHUB_OUTPUT" ;;
+            3) echo "regressed=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::the report exited $status"; exit "$status" ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baseline
+          path: ${{ runner.temp }}/baseline.json
+      - name: Fail on a regression
+        if: inputs.fail_on_regression && steps.report.outputs.regressed == 'true'
+        run: |
+          echo "::error::an entry got worse than its baseline; the summary names it"
+          exit 1
