@@ -1,0 +1,29 @@
+name: Publish
+
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and check on every host, publish nothing'
+        type: boolean
+        default: true
+
+# GitHub refuses the run when any job of the called workflow asks for more than this, used or not.
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  publish:
+    uses: daukle/workflows/.github/workflows/publish.yml@<commit>
+    with:
+      runners: |
+        [
+          { "runner": "ubuntu-24.04", "setup": "sudo apt-get update && sudo apt-get install -y ninja-build" },
+          { "runner": "windows-2022" },
+          { "runner": "macos-15" }
+        ]
+      dispatch: example/catalog:regenerate.yml
+      dry_run: ${{ inputs.dry_run || false }}
