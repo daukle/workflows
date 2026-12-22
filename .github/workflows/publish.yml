@@ -6,6 +6,9 @@ name: Publish
 #
 # It runs on a tag, the one the manifest's [publish.github-release] names, and builds that commit. The
 # manifest reads its token from GITHUB_TOKEN, the default.
+#
+# The manifest needs daukle/github 2.0.0 or newer. An older one does not know the steps and would
+# publish at once, so the run stops before it gets a token.
 
 on:
   workflow_call:
@@ -31,12 +34,14 @@ on:
         default: false
     secrets:
       token:
-        description: "Only for a release or a dispatch in another repository; without it the job's own token is used"
+        description: "Only for a release or a dispatch in another repository, and then used for both; without it the job's own token is used. A release in another repository needs the tag there too"
         required: false
 
 permissions: {}
 
 # Two runs for one tag would share the draft, and one could publish it while the other replaces a file.
+# GitHub keeps one waiting run per group: a third for the same tag cancels the second, so call this
+# workflow once per tag.
 concurrency:
   group: daukle-publish-${{ github.repository }}-${{ github.ref }}${{ inputs.dry_run && '-dry-run' || '' }}
   cancel-in-progress: false
@@ -92,6 +97,16 @@ jobs:
         env:
           SETUP: ${{ fromJSON(inputs.runners)[0].setup }}
         run: bash -euo pipefail -c "$SETUP"
+      - name: Refuse a publisher that does not know the steps
+        env:
+          DAUKLE: ${{ inputs.daukle }}
+          DAUKLE_RELEASE_STEP: check
+          GITHUB_TOKEN: ''
+        run: |
+          $DAUKLE publish github-release || {
+            echo "::error::the step check failed. If the message above asks for a token, the manifest's daukle/github is older than 2.0.0"
+            exit 1
+          }
       - name: Open the draft
         env:
           DAUKLE: ${{ inputs.daukle }}

@@ -1,3 +1,4 @@
+# The manifest needs daukle/github 2.0.0 or newer. An older one publishes at once instead of waiting.
 name: Publish
 
 on:
@@ -27,3 +28,7 @@ jobs:
         ]
       dispatch: example/catalog:regenerate.yml
       dry_run: ${{ inputs.dry_run || false }}
+    secrets:
+      # The job's own token cannot start a workflow in another repository, as dispatch does here. This
+      # one replaces it everywhere, so it also writes releases here. Leave both out if you need neither.
+      token: ${{ secrets.RELEASE_AND_DISPATCH_TOKEN }}
